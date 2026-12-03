@@ -88,6 +88,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 
 @Immutable
 internal data class Unread(val reply: Int = 0, val at: Int = 0, val like: Int = 0, val system: Int = 0)
@@ -189,11 +190,11 @@ internal class MessagesViewModel : ViewModel() {
         val list = raw.map { s ->
             val id = s.long("talker_id")
             val last = s.obj("last_msg")
-            val user = users[id]
+            val (name, face) = resolveSessionIdentity(id, users[id], s)
             Session(
                 talkerId = id,
-                name = user?.name?.ifEmpty { null } ?: s.str("group_name").ifEmpty { if (id >= 844424930000000L) "系统消息" else id.toString() },
-                face = user?.face?.ifEmpty { null } ?: s.str("group_cover"),
+                name = name,
+                face = face,
                 preview = msgPreview(last.int("msg_type"), parseMsgContent(last.str("content")), last.int("msg_status")),
                 time = last.long("timestamp"),
                 unread = s.int("unread_count"),
@@ -204,6 +205,26 @@ internal class MessagesViewModel : ViewModel() {
         val hasMore = data.int("has_more") == 1 && list.isNotEmpty()
         Page(list, hasMore, list.lastOrNull()?.sessionTs?.toString())
     }
+}
+
+/**
+ * Talker display identity for a session row: user card first, then official
+ * `account_info` (社区中心, 服务通知…), then group metadata, then fallback.
+ */
+internal fun resolveSessionIdentity(
+    talkerId: Long,
+    user: MsgUser?,
+    session: JsonObject,
+): Pair<String, String> {
+    val account = session.obj("account_info")
+    val name = user?.name?.trim()?.ifEmpty { null }
+        ?: account.str("name").trim().ifEmpty { null }
+        ?: session.str("group_name").trim().ifEmpty { null }
+        ?: if (talkerId >= 844424930000000L) "系统消息" else talkerId.toString()
+    val face = user?.face?.trim()?.ifEmpty { null }
+        ?: account.str("pic_url").trim().ifEmpty { null }
+        ?: session.str("group_cover").trim()
+    return name to face
 }
 
 private data class NoticeEntry(
