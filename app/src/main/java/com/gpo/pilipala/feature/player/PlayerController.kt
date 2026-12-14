@@ -353,7 +353,7 @@ internal class PiliPlayerController(
                 urlAttempt++
                 prepare(pos, playWhenReady = true)
             } else {
-                phase = PlayerPhase.Error(errorLabel(error))
+                phase = PlayerPhase.Error(errorLabel(error, lines = candidates))
                 onQueueItemFailed()
             }
         }
@@ -1320,14 +1320,23 @@ internal class PiliPlayerController(
         }
     }
 
-    private fun errorLabel(e: PlaybackException): String = when (e.errorCode) {
-        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "网络连接失败"
-        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "视频地址失效"
-        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-        PlaybackException.ERROR_CODE_DECODING_FAILED -> "解码失败"
-        else -> "播放失败"
+    /**
+     * The message once every issued address (and, through CdnRouter, every working mirror)
+     * has been tried: says so, with the HTTP status when there was one.
+     */
+    private fun errorLabel(e: PlaybackException, lines: Int = 1): String {
+        val status = generateSequence(e.cause) { it.cause }.take(8)
+            .firstNotNullOfOrNull { (it as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode }
+        return when (e.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> if (lines > 1) "所有线路都连接失败" else "网络连接失败"
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                (if (lines > 1) "所有线路都拒绝了请求" else "视频地址失效") + (status?.let { "（HTTP $it）" } ?: "")
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED -> "解码失败"
+            else -> "播放失败"
+        }
     }
 }
 

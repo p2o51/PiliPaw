@@ -137,6 +137,8 @@ class ParallelRangeDataSource(private val upstream: DataSource) : DataSource {
                 override fun onPiece(url: String, bytes: Long, ms: Long) = ParallelLoad.onPiece(CdnHosts.hostOf(url), bytes, ms)
                 override fun onRetry(url: String, error: IOException) {
                     android.util.Log.i("PiliRange", "piece retry on ${CdnHosts.hostOf(url)}: ${error.message}")
+                    // A mirror that refuses the file (403 region block, DNS gone): later streams skip it.
+                    if (error !is java.io.InterruptedIOException && CdnHealth.isHostFailure(error)) CdnHealth.markDown(CdnHosts.hostOf(url))
                     ParallelLoad.onRetry()
                 }
                 override fun onTransfer(bytes: Long, busyNanos: Long) = report(bytes, busyNanos)
