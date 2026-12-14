@@ -66,9 +66,12 @@ class CdnDataSource(private val upstream: DataSource) : DataSource {
         lastReportAt = openedAt
         val spec = if (routed == original) dataSpec else dataSpec.buildUpon().setUri(Uri.parse(routed)).build()
         return try {
-            upstream.open(spec)
+            upstream.open(spec).also { CdnRouter.onOpened(host) }
+        } catch (e: CdnSwitchException) {
+            throw e
         } catch (e: IOException) {
-            CdnRouter.onError(original, host)
+            // A dead line goes on the down list here, so ExoPlayer's retry is routed elsewhere.
+            CdnRouter.onOpenError(original, host, e)
             throw e
         }
     }

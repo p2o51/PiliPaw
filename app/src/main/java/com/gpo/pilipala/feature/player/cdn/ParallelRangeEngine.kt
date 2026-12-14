@@ -333,7 +333,7 @@ internal class ParallelRangeEngine(
 
     private fun receive(p: Piece, r: Response) {
         val askedFrom = p.start + p.filled
-        if (r.code != 206) throw IOException("HTTP ${r.code}")
+        if (r.code != 206) throw HttpStatusException(r.code)
         val cr = parseContentRange(r.header("Content-Range")) ?: throw IOException("no Content-Range")
         if (cr[0] != askedFrom || cr[1] != p.end) throw IOException("Content-Range ${cr[0]}-${cr[1]} != $askedFrom-${p.end}")
         val source = r.body.byteStream()

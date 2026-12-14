@@ -105,6 +105,13 @@ object CdnRouter {
         bufferedAheadMs: () -> Long,
     ) {
         val all = videoUrls + audioUrls
+        // A fresh play URL answer (new signatures) gets a fresh chance on the hosts it names: a
+        // 403 there may have been an expired URL, not a dead line. A re-prepare of the same
+        // answer (next backup after an error) keeps what was learned.
+        val previous = session
+        if (previous == null || previous.videoUrls.intersect(videoUrls.toSet()).isEmpty()) {
+            all.forEach { CdnHealth.markUp(CdnHosts.hostOf(it)) }
+        }
         session = Session(
             id = ++sessionSeq,
             videoUrls = videoUrls.toSet(),
@@ -136,7 +143,7 @@ object CdnRouter {
 
     private val audioFileRe = Regex("-302\\d\\d\\.m4s$")
 
-    private fun pathOf(url: String): String? = runCatching { java.net.URI(url).rawPath }.getOrNull()
+    private fun pathOf(url: String): String? = CdnHosts.pathOf(url)
 
     /** An audio stream file (by the session's issued URLs, or Bilibili's 302xx audio ids). */
     fun isAudioUrl(url: String): Boolean {
@@ -164,13 +171,17 @@ object CdnRouter {
         s?.let { it.videoUrls + it.audioUrls }.orEmpty().forEach { u ->
             val h = CdnHosts.hostOf(u)
             val kind = CdnHosts.classify(u)
-            if (h != primary && h !in failing && pathOf(u) == path && (kind == CdnHosts.Kind.Upos || kind == CdnHosts.Kind.Akamai)) {
+            if (h != primary && h !in failing && CdnHosts.usable(h) && !CdnHealth.isDown(h) && pathOf(u) == path &&
+                (kind == CdnHosts.Kind.Upos || kind == CdnHosts.Kind.Akamai)
+            ) {
                 alternates.putIfAbsent(h, u)
             }
         }
         if (CdnHosts.classify(url) == CdnHosts.Kind.Upos) {
             CdnHosts.POOL.forEach { h ->
-                if (h.host != primary && h.host !in failing) CdnHosts.swap(url, h.host)?.let { alternates.putIfAbsent(h.host, it) }
+                if (h.host != primary && h.host !in failing && !CdnHealth.isDown(h.host)) {
+                    CdnHosts.swap(url, h.host)?.let { alternates.putIfAbsent(h.host, it) }
+                }
             }
         }
         val ranked = alternates.entries.sortedByDescending { history(it.key) ?: -1.0 }
@@ -208,8 +219,27 @@ object CdnRouter {
 
     // ── Routing (called on loader threads) ──────────────────────────────────
 
-    /** The URL a request should actually go to. */
+    /**
+     * The URL a request should actually go to: the line the rules below pick, unless that
+     * host just failed ([CdnHealth]) — then the issued URL, the same file on another issued
+     * host, or a pool mirror, whichever is up first. Never stuck on one dead line.
+     */
     fun route(url: String): String {
+        val first = preferred(url)
+        val firstHost = CdnHosts.hostOf(first)
+        if (CdnHosts.usable(firstHost) && !CdnHealth.isDown(firstHost)) return first
+        val s = session
+        val issued = s?.let { it.videoUrls + it.audioUrls }.orEmpty()
+        val pool = listOfNotNull(s?.activeHost) + CdnHosts.POOL.map { it.host }
+        return CdnHosts.alternative(url, issued, pool.distinct(), CdnHealth::isDown) ?: first
+    }
+
+    /** 固定线路 when it can be used now (not retired, not just failed); null = go native. */
+    private fun fixedTarget(): String? =
+        CdnSettings.fixedHost.value.takeIf { CdnHosts.usable(it) && !CdnHealth.isDown(it) }
+
+    /** The rule-based choice, before line health is considered. */
+    private fun preferred(url: String): String {
         val mode = CdnSettings.mode.value
         val kind = CdnHosts.classify(url)
         // Fixed rules first.
@@ -220,11 +250,11 @@ object CdnRouter {
             }
         }
         if (kind == CdnHosts.Kind.Pcdn && CdnSettings.avoidPcdn.value) {
-            val target = if (mode == "fixed") CdnSettings.fixedHost.value else (session?.activeHost ?: CdnHosts.DEFAULT_TARGET)
+            val target = (if (mode == "fixed") fixedTarget() else session?.activeHost) ?: CdnHosts.DEFAULT_TARGET
             return CdnHosts.swap(url, target) ?: url
         }
         return when (mode) {
-            "fixed" -> CdnHosts.swap(url, CdnSettings.fixedHost.value) ?: url
+            "fixed" -> fixedTarget()?.let { CdnHosts.swap(url, it) } ?: url
             "auto" -> {
                 val s = session ?: return url
                 val target = s.activeHost ?: return url
@@ -244,18 +274,18 @@ object CdnRouter {
     private fun siblingSwap(url: String, target: String): String? {
         val s = session ?: return null
         val group = if (url in s.videoUrls) s.videoUrls else if (url in s.audioUrls) s.audioUrls else return null
-        val path = runCatching { android.net.Uri.parse(url).path }.getOrNull() ?: return null
+        val path = pathOf(url) ?: return null
         val sibling = group.firstOrNull {
-            CdnHosts.classify(it) == CdnHosts.Kind.Upos && runCatching { android.net.Uri.parse(it).path }.getOrNull() == path
+            CdnHosts.classify(it) == CdnHosts.Kind.Upos && pathOf(it) == path
         } ?: return null
         return CdnHosts.swap(sibling, target)
     }
 
     /** The issued URL on [host] for the same representation (same path) as [url], if Bilibili issued one. */
     private fun issuedOn(s: Session, url: String, host: String): String? {
-        val path = runCatching { android.net.Uri.parse(url).path }.getOrNull() ?: return null
+        val path = pathOf(url) ?: return null
         return (s.videoUrls + s.audioUrls).firstOrNull {
-            CdnHosts.hostOf(it) == host && runCatching { android.net.Uri.parse(it).path }.getOrNull() == path
+            CdnHosts.hostOf(it) == host && pathOf(it) == path
         }
     }
 
@@ -280,6 +310,25 @@ object CdnRouter {
         if (!judged || s.requiredBps <= 0) return
         val short = bps < s.requiredBps * 6 / 5
         if (short && s.bufferedAheadMs() < 30_000) maybeRace(s, original, host, position, bps, "线路速度不足")
+    }
+
+    /** A media request opened on [host]: it serves again. */
+    fun onOpened(host: String) = CdnHealth.markUp(host)
+
+    /**
+     * A media request failed to open on [host]. A host failure (HTTP status, DNS, refused,
+     * TLS) puts the host on [CdnHealth]'s down list, so ExoPlayer's immediate retry goes
+     * through [route] to another line; then the usual error accounting.
+     */
+    fun onOpenError(original: String, host: String, error: Throwable) {
+        if (CdnHealth.isHostFailure(error)) {
+            CdnHealth.markDown(host)
+            android.util.Log.i("PiliCdn", "line $host down: ${error.message}")
+            if (CdnSettings.mode.value == "fixed" && host == CdnSettings.fixedHost.value && session != null) {
+                _status.value = _status.value.copy(note = "固定线路不可用，已改用其他线路")
+            }
+        }
+        onError(original, host)
     }
 
     fun onError(original: String, host: String) {
@@ -375,7 +424,7 @@ object CdnRouter {
         // Issued Akamai host: only reachable through its issued URL.
         if (host.endsWith(".akamaized.net")) {
             return (s.videoUrls + s.audioUrls).firstOrNull { CdnHosts.hostOf(it) == host }
-                ?.takeIf { runCatching { android.net.Uri.parse(it).path }.getOrNull() == runCatching { android.net.Uri.parse(original).path }.getOrNull() }
+                ?.takeIf { pathOf(it) == pathOf(original) }
         }
         return CdnHosts.swap(sourceUrl, host)
     }
@@ -387,7 +436,7 @@ object CdnRouter {
         val failing = s.errors.filterValues { synchronized(it) { it.count { t -> now - t < 30_000 } } >= 2 }.keys
         val candidates = (s.issuedHosts.filter { CdnHosts.classify("https://$it/") != CdnHosts.Kind.Pcdn } + CdnHosts.POOL.map { it.host })
             .distinct()
-            .filter { it != current && it !in resting && it !in failing }
+            .filter { it != current && it !in resting && it !in failing && CdnHosts.usable(it) && !CdnHealth.isDown(it) }
         val issuedOther = s.issuedHosts.firstOrNull { it in candidates }
         val measured = candidates.mapNotNull { h -> history(h)?.let { h to it } }
         val median = measured.map { it.second }.sorted().let { if (it.isEmpty()) 0.0 else it[(it.size - 1) / 2] }
